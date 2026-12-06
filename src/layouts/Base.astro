@@ -1,0 +1,20 @@
+---
+const version = import.meta.env.PUBLIC_SITE_VERSION ?? 'dev';
+---
+<!doctype html>
+<html lang="en" data-site-version={version}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="site-version" content={version} />
+    <title>Rosteroni</title>
+  </head>
+  <body>
+    <main>
+      <h1>Rosteroni</h1>
+      <p>The hosted Rosteroni solution.</p>
+      <slot />
+    </main>
+    <footer>Version <code data-site-version={version}>{version}</code></footer>
+  </body>
+</html>

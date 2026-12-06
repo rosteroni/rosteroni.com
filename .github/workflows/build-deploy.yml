@@ -1,0 +1,303 @@
+name: Build and deploy
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  # Manual re-deploy / recovery path: re-running a failed release job keeps the
+  # computed version, a dispatch recomputes it from the tag ladder.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  version:
+    name: Next version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      current: ${{ steps.resolve.outputs.current }}
+      release: ${{ steps.resolve.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - run: npm ci
+
+      - name: Prepare release notes file
+        run: touch release-notes.md
+
+      - name: Compute next version
+        id: next
+        continue-on-error: true
+        run: node scripts/next-version.mjs --github-output --notes-file release-notes.md
+
+      - name: Resolve version
+        id: resolve
+        env:
+          RAW_VERSION: ${{ steps.next.outputs.version }}
+          RAW_CURRENT: ${{ steps.next.outputs.current }}
+          RAW_RELEASE: ${{ steps.next.outputs.release }}
+          RAW_PREVIEW: ${{ steps.next.outputs.preview }}
+          RAW_REASON: ${{ steps.next.outputs.reason }}
+        run: |
+          set -euo pipefail
+          pkg="$(node -p 'require("./package.json").version')"
+          version="${RAW_VERSION:-$pkg}"
+          current="${RAW_CURRENT:-$pkg}"
+          release="${RAW_RELEASE:-false}"
+          preview="${RAW_PREVIEW:-false}"
+          reason="${RAW_REASON:-version calculation failed; fell back to package.json}"
+          {
+            echo "version=$version"
+            echo "current=$current"
+            echo "release=$release"
+            echo "preview=$preview"
+            echo "reason=$reason"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Version"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| next version | \`$version\` |"
+            echo "| last released | \`$current\` |"
+            echo "| release due | $([ "$release" = true ] && echo yes || echo no) |"
+            echo "| release-please | $([ "$preview" = true ] && echo yes || echo 'no (package.json fallback)') |"
+            echo ""
+            echo "> $reason"
+            echo ""
+            echo "<sub>Computed by \`scripts/next-version.mjs\` from tags plus conventional commits. This job never tags or publishes.</sub>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 14
+
+  build:
+    name: Build
+    needs: version
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Resolve build version
+        id: v
+        run: |
+          set -euo pipefail
+          version="${VERSION:-}"
+          if [ -z "$version" ]; then
+            version="$(node -p 'require("./package.json").version')"
+            echo "::warning::version job produced no version; stamping package.json version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "PUBLIC_SITE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Assert version stamp
+        run: |
+          set -euo pipefail
+          test "$(cat dist/VERSION)" = "$PUBLIC_SITE_VERSION"
+          grep -qF "data-site-version=\"$PUBLIC_SITE_VERSION\"" dist/index.html
+          echo "dist/ carries version \`$PUBLIC_SITE_VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  deploy:
+    name: Deploy
+    needs: [version, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: site-dist
+          path: dist
+
+      - name: Assert artifact carries the built version
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: test "$(cat dist/VERSION)" = "$VERSION"
+
+      - name: Deploy to Cloudflare Pages
+        id: deploy
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4.171.0"
+          command: pages deploy dist --project-name=rosteroni-com --branch ${{ github.head_ref || github.ref_name }}
+
+      - name: Summarise deployment
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          {
+            echo "## Deploy"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| version | \`$VERSION\` |"
+            echo "| branch | \`$BRANCH\` |"
+            echo "| url | ${{ steps.deploy.outputs.deployment-url }} |"
+            echo "| alias | ${{ steps.deploy.outputs.pages-deployment-alias-url }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment PR
+        if: github.event_name == 'pull_request'
+        uses: thollander/actions-comment-pull-request@v3
+        with:
+          comment-tag: deployment
+          message: |
+            Preview for `${{ needs.build.outputs.version }}` deployed to ${{ steps.deploy.outputs.pages-deployment-alias-url || steps.deploy.outputs.deployment-url }}
+
+  release:
+    name: Release
+    needs: [version, build, deploy]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.version.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: v${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: site-dist
+          path: site
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: .
+
+      - name: Assert the artifact carries the release version
+        run: test "$(cat site/VERSION)" = "$VERSION"
+
+      - name: Tag
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            existing="$(git rev-list -n1 "$TAG")"
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $TAG already exists at $existing, not $GITHUB_SHA"
+              exit 1
+            fi
+            echo "tag $TAG already points at this commit; reusing"
+          else
+            git tag -a "$TAG" -m "Release $TAG" "$GITHUB_SHA"
+          fi
+          git push origin "refs/tags/$TAG"
+
+          major_minor="${TAG%.*}"
+          major="${TAG%%.*}"
+          git tag -f "$major_minor" "$GITHUB_SHA"
+          git tag -f "$major" "$GITHUB_SHA"
+          git push --force origin "refs/tags/$major_minor" "refs/tags/$major"
+
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: rosteroni-com-${{ needs.version.outputs.version }}.zip
+        run: |
+          set -euo pipefail
+          (cd site && zip -qr "../$ASSET" .)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file release-notes.md "$ASSET"
+          fi
+          {
+            echo "## Release"
+            echo ""
+            echo "- tag: \`$TAG\`"
+            echo "- sliding tags: \`v${VERSION%.*}\`, \`v${VERSION%%.*}\`"
+            echo "- release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            echo "- asset: \`$ASSET\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  semantic:
+    name: Validate PR title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            build
+            chore
+            ci
+            docs
+            feat
+            fix
+            perf
+            refactor
+            revert
+            style
+            test
+          requireScope: false
+          subjectPattern: ^(?![A-Z]).+$
+          subjectPatternError: |
+            The subject "{subject}" in "{title}" must start with a lowercase letter, e.g. "fix: correct the deploy branch".
+          wip: false
